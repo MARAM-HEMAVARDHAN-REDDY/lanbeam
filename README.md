@@ -7,7 +7,11 @@ Send files and text directly between two devices on the same Wi-Fi, from the bro
 ## How to use
 1. On device A, open the page and tap **Create code**.
 2. On device B, open the page and type the code (or scan the QR).
-3. Drop files or paste text on either side. Transfers go both ways.
+3. Tap **Choose files** or **Choose folder** (or drop files/folders, or paste text) on either side. Transfers go both ways.
+
+## Folders
+- **Choose folder** keeps the folder structure. On Android, pick a folder such as `DCIM/Camera` or `Pictures`; Android doesn't let browsers open the whole internal storage or the `Download` folder itself.
+- The receiver gets one entry per folder with **Download ZIP** (uncompressed, up to 4 GB) and, in desktop Chrome/Edge, **Save into a folder…** which recreates the folders on disk. Each file can also be saved on its own.
 
 ## How it works
 - WebRTC data channel, peer-to-peer. Files are never uploaded anywhere.

@@ -72,6 +72,11 @@ textarea{min-height:80px;resize:vertical}
 .stats .muted{font-size:12px}
 label.chk{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--muted)}
 .hidden{display:none!important}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+details{margin-top:8px;font-size:14px}
+details summary{cursor:pointer;color:var(--muted)}
+details .files{display:flex;flex-direction:column;gap:4px;margin-top:6px;max-height:240px;overflow:auto}
+details .files a{font-weight:400;overflow-wrap:anywhere}
 footer{color:var(--muted);font-size:12px;text-align:center;margin-top:20px}
 </style>
 </head>
@@ -130,12 +135,18 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:20px}
       </div>
     </div>
     <div class="card">
-      <h2>Send files</h2>
+      <h2>Send files or folders</h2>
+      <div class="row" style="margin-bottom:10px">
+        <button class="primary" id="btnFiles" style="flex:1">Choose files</button>
+        <button id="btnFolder" style="flex:1">Choose folder</button>
+      </div>
       <div class="drop" id="drop">
-        <strong>Drop files here or tap to choose</strong>
+        <strong>…or drop files / folders here</strong>
         <span class="muted">Any size, any number. They go one after another.</span>
       </div>
+      <p class="muted" style="margin:10px 0 0;font-size:13px">On Android, pick a folder such as <b>DCIM/Camera</b>, <b>Pictures</b> or <b>WhatsApp/Media</b>. Android doesn't let browsers open the whole internal storage or the Download folder itself.</p>
       <input type="file" id="fileInput" multiple class="hidden">
+      <input type="file" id="folderInput" webkitdirectory directory multiple class="hidden">
     </div>
     <div class="card">
       <h2>Send text / link</h2>
@@ -168,7 +179,8 @@ let peer = null, conn = null, dc = null, chunkSize = 64 * 1024;
 let connectTimer = null;
 let totalSent = 0, totalRecv = 0;
 let sendQueue = [], sending = false;
-let incoming = null;          // {id, name, size, type, parts:[], pending:[], pendingBytes, got, el, t0}
+let incoming = null;          // {id, name, size, type, parts:[], pending:[], pendingBytes, got, el, t0, batch, path, crc}
+let incomingBatch = null;     // {id, name, count, size, files:[{path, blob, size, crc}], got, el, t0}
 let wakeLock = null;
 
 // ---------- helpers ----------
@@ -344,7 +356,9 @@ function onClosed(msg) {
   setStatus('bad', msg);
   conn = null; dc = null;
   sending = false; keepAwake(false);
-  if (incoming) { setProgress(incoming.el, incoming.got, incoming.size, 'interrupted'); incoming = null; }
+  if (incoming && incoming.el) setProgress(incoming.el, incoming.got, incoming.size, 'interrupted');
+  if (incomingBatch) setProgress(incomingBatch.el, incomingBatch.got, incomingBatch.size, 'interrupted after ' + incomingBatch.files.length + ' files');
+  incoming = null; incomingBatch = null;
   sendQueue.forEach(j => setProgress(j.el, 0, j.size, 'not sent'));
   sendQueue = [];
   $('btnLeave').classList.add('hidden');
@@ -367,10 +381,46 @@ function ctl(obj) { dc.send(JSON.stringify(obj)); }
 
 function queueFiles(files) {
   for (const f of files) {
-    const job = { id: uid(), file: f, size: f.size, el: addItem('out', f.name, 'queued · ' + fmt(f.size)) };
+    const job = { kind: 'file', id: uid(), file: f, size: f.size, el: addItem('out', f.name, 'queued · ' + fmt(f.size)) };
     sendQueue.push(job);
   }
   pumpQueue();
+}
+
+// entries: [{file, path}] where path is "Folder/sub/name.ext"; one batch per top-level folder
+function queueFolder(entries) {
+  const groups = new Map();
+  for (const e of entries) {
+    const root = e.path.includes('/') ? e.path.split('/')[0] : '';
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root).push(e);
+  }
+  for (const [root, list] of groups) {
+    if (!root) { queueFiles(list.map(e => e.file)); continue; }
+    const size = list.reduce((s, e) => s + e.file.size, 0);
+    sendQueue.push({ kind: 'batch', id: uid(), name: root, list, size, count: list.length,
+                     el: addItem('out', root + '/', 'queued · ' + list.length + ' files · ' + fmt(size)) });
+  }
+  pumpQueue();
+}
+
+// Collect dropped folders (desktop drag & drop)
+async function walkEntries(entries) {
+  const out = [];
+  async function walk(entry, prefix) {
+    if (entry.isFile) {
+      const f = await new Promise((res, rej) => entry.file(res, rej));
+      out.push({ file: f, path: prefix + f.name });
+    } else if (entry.isDirectory) {
+      const r = entry.createReader(); let got;
+      do {
+        got = await new Promise((res, rej) => r.readEntries(res, rej));
+        for (const e of got) await walk(e, prefix + entry.name + '/');
+      } while (got.length);
+    }
+  }
+  for (const e of entries) await walk(e, '');
+  return out;
 }
 
 function waitDrain() {
@@ -387,7 +437,7 @@ async function pumpQueue() {
   sending = true; keepAwake(true);
   while (sendQueue.length && dc && dc.readyState === 'open') {
     const job = sendQueue[0];
-    try { await sendFile(job); } catch (e) { setProgress(job.el, 0, job.size, 'failed: ' + e.message); }
+    try { await (job.kind === 'batch' ? sendBatch(job) : sendFile(job)); } catch (e) { setProgress(job.el, 0, job.size, 'failed: ' + e.message); }
     sendQueue.shift();
   }
   sending = false;
@@ -395,10 +445,40 @@ async function pumpQueue() {
 }
 
 async function sendFile(job) {
-  const f = job.file;
-  ctl({ t: 'file', id: job.id, name: f.name, size: f.size, mime: f.type || 'application/octet-stream' });
   const t0 = performance.now();
-  const startTotal = totalSent;
+  job.t0 = t0;
+  pendingAcks.set(job.id, job);
+  await streamFile(job.file, { id: job.id }, q => {
+    const w = Math.max(0, q - dc.bufferedAmount);
+    setProgress(job.el, w, job.size, fmt(w) + ' / ' + fmt(job.size) + ' · ' + fmtSpeed(w / ((performance.now() - t0) / 1000)));
+  });
+  setProgress(job.el, job.size, job.size, fmt(job.size) + ' · finishing…');
+  await waitDrain();
+}
+
+async function sendBatch(job) {
+  const t0 = performance.now();
+  job.t0 = t0;
+  pendingAcks.set(job.id, job);
+  ctl({ t: 'batch', id: job.id, name: job.name, count: job.count, size: job.size });
+  let base = 0, i = 0;
+  for (const e of job.list) {
+    i++;
+    await streamFile(e.file, { id: uid(), b: job.id, path: e.path }, q => {
+      const w = Math.max(0, base + q - dc.bufferedAmount);
+      setProgress(job.el, w, job.size, i + '/' + job.count + ' files · ' + fmt(w) + ' / ' + fmt(job.size) + ' · ' + fmtSpeed(w / ((performance.now() - t0) / 1000)));
+    });
+    base += e.file.size;
+  }
+  ctl({ t: 'bend', id: job.id });
+  setProgress(job.el, job.size, job.size, job.count + ' files · ' + fmt(job.size) + ' · finishing…');
+  await waitDrain();
+}
+
+// Streams one file: 'file' header, binary chunks, 'end'. onProg(bytesQueuedForThisFile)
+async function streamFile(f, meta, onProg) {
+  ctl(Object.assign({ t: 'file', name: f.name, size: f.size, mime: f.type || 'application/octet-stream' }, meta));
+  let queued = 0;
   let off = 0;
   let next = f.size ? f.slice(0, Math.min(READ_BLOCK, f.size)).arrayBuffer() : null;
   let lastUi = 0;
@@ -413,20 +493,13 @@ async function sendFile(job) {
       const view = new Uint8Array(buf, p, Math.min(chunkSize, buf.byteLength - p));
       dc.send(view);
       totalSent += view.byteLength;
+      queued += view.byteLength;
       const now = performance.now();
-      if (now - lastUi > 150) {
-        lastUi = now;
-        const onWire = totalSent - startTotal - dc.bufferedAmount;
-        setProgress(job.el, onWire, f.size, fmt(onWire) + ' / ' + fmt(f.size) + ' · ' + fmtSpeed(onWire / ((now - t0) / 1000)));
-      }
+      if (now - lastUi > 150) { lastUi = now; onProg(queued); }
     }
     off = blockEnd;
   }
-  job.t0 = t0;
-  pendingAcks.set(job.id, job);
-  ctl({ t: 'end', id: job.id });
-  setProgress(job.el, f.size, f.size, fmt(f.size) + ' · finishing…');
-  await waitDrain();
+  ctl({ t: 'end', id: meta.id });
 }
 const pendingAcks = new Map();
 
@@ -442,19 +515,26 @@ function sendText(text) {
 function onData(data) {
   if (typeof data === 'string') {
     let m; try { m = JSON.parse(data); } catch (e) { return; }
-    if (m.t === 'file') {
-      incoming = { id: m.id, name: m.name, size: m.size, mime: m.mime, parts: [], pending: [], pendingBytes: 0, got: 0, t0: performance.now(), lastUi: 0,
-                   el: addItem('in', m.name, '0 / ' + fmt(m.size)) };
+    if (m.t === 'batch') {
+      incomingBatch = { id: m.id, name: safeName(m.name), count: m.count, size: m.size, files: [], got: 0, t0: performance.now(), lastUi: 0,
+                        el: addItem('in', safeName(m.name) + '/', '0/' + m.count + ' files · ' + fmt(m.size)) };
       keepAwake(true);
-      if (m.size === 0) {} // finished by 'end'
+    } else if (m.t === 'file') {
+      const batch = m.b && incomingBatch && incomingBatch.id === m.b ? incomingBatch : null;
+      incoming = { id: m.id, name: m.name, size: m.size, mime: m.mime || 'application/octet-stream', parts: [], pending: [], pendingBytes: 0, got: 0, t0: performance.now(), lastUi: 0,
+                   batch, path: safePath(m.path || m.name), crc: -1,
+                   el: batch ? null : addItem('in', m.name, '0 / ' + fmt(m.size)) };
+      keepAwake(true);
     } else if (m.t === 'end') {
       finishIncoming();
+    } else if (m.t === 'bend') {
+      finishBatch();
     } else if (m.t === 'done') {
       const job = pendingAcks.get(m.id);
       if (job) {
         pendingAcks.delete(m.id);
         const secs = (performance.now() - job.t0) / 1000;
-        setProgress(job.el, job.size, job.size, fmt(job.size) + ' · delivered · ' + fmtSpeed(job.size / Math.max(secs, 0.001)) + ' avg');
+        setProgress(job.el, job.size, job.size, (job.kind === 'batch' ? job.count + ' files · ' : '') + fmt(job.size) + ' · delivered · ' + fmtSpeed(job.size / Math.max(secs, 0.001)) + ' avg');
       }
     } else if (m.t === 'text') {
       const el = addItem('in', 'Text', 'received');
@@ -477,10 +557,103 @@ function onData(data) {
     incoming.pending = []; incoming.pendingBytes = 0;
   }
   const now = performance.now();
-  if (now - incoming.lastUi > 150) {
+  const b = incoming.batch;
+  if (b) {
+    incoming.crc = crc32(incoming.crc, new Uint8Array(buf)); // needed for the ZIP
+    b.got += buf.byteLength;
+    if (now - b.lastUi > 150) {
+      b.lastUi = now;
+      setProgress(b.el, b.got, b.size, (b.files.length + 1) + '/' + b.count + ' files · ' + fmt(b.got) + ' / ' + fmt(b.size) + ' · ' + fmtSpeed(b.got / ((now - b.t0) / 1000)));
+    }
+  } else if (now - incoming.lastUi > 150) {
     incoming.lastUi = now;
     setProgress(incoming.el, incoming.got, incoming.size, fmt(incoming.got) + ' / ' + fmt(incoming.size) + ' · ' + fmtSpeed(incoming.got / ((now - incoming.t0) / 1000)));
   }
+}
+
+const safeName = s => String(s || 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+$/, '_').slice(0, 200) || 'file';
+const safePath = p => String(p || 'file').split(/[\\/]+/).filter(s => s && s !== '.' && s !== '..').map(safeName).join('/') || 'file';
+
+const CRC_T = (() => { const t = new Int32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c; } return t; })();
+function crc32(crc, u8) { for (let i = 0; i < u8.length; i++) crc = CRC_T[(crc ^ u8[i]) & 255] ^ (crc >>> 8); return crc; }
+
+// Uncompressed ("stored") ZIP built from Blobs, so nothing is copied into memory again.
+function buildZip(files) {
+  const enc = new TextEncoder(), parts = [], central = [];
+  const d = new Date();
+  const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+  const date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  let off = 0;
+  for (const f of files) {
+    const name = enc.encode(f.path);
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
+    h.setUint16(10, time, true); h.setUint16(12, date, true); h.setUint32(14, f.crc, true);
+    h.setUint32(18, f.size, true); h.setUint32(22, f.size, true); h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
+    parts.push(h.buffer, name, f.blob);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true);
+    c.setUint16(12, time, true); c.setUint16(14, date, true); c.setUint32(16, f.crc, true);
+    c.setUint32(20, f.size, true); c.setUint32(24, f.size, true); c.setUint16(28, name.length, true);
+    c.setUint32(42, off, true);
+    central.push(c.buffer, name);
+    off += 30 + name.length + f.size;
+  }
+  const cd = central.reduce((s, p) => s + p.byteLength, 0);
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+  e.setUint32(12, cd, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...central, e.buffer], { type: 'application/zip' });
+}
+
+async function saveToFolder(files, btn) {
+  const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+  let n = 0;
+  for (const f of files) {
+    const segs = f.path.split('/');
+    let d = dir;
+    for (const s of segs.slice(0, -1)) d = await d.getDirectoryHandle(s, { create: true });
+    const fh = await d.getFileHandle(segs[segs.length - 1], { create: true });
+    const w = await fh.createWritable(); await w.write(f.blob); await w.close();
+    btn.textContent = 'Saving… ' + (++n) + '/' + files.length;
+  }
+  btn.textContent = 'Saved to folder ✓';
+}
+
+function finishBatch() {
+  const b = incomingBatch; if (!b) return;
+  incomingBatch = null;
+  const secs = (performance.now() - b.t0) / 1000;
+  setProgress(b.el, b.got, b.size, b.files.length + ' files · ' + fmt(b.got) + ' · ' + fmtSpeed(b.got / Math.max(secs, 0.001)) + ' avg');
+  const extra = b.el.querySelector('.extra');
+  const actions = document.createElement('div'); actions.className = 'actions';
+  const zipOk = b.files.length < 65535 && b.got + b.files.length * 400 < 4294000000;
+  if (zipOk) {
+    const z = document.createElement('button'); z.className = 'small primary'; z.textContent = 'Download ZIP';
+    z.onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(buildZip(b.files)); a.download = b.name + '.zip'; a.click(); };
+    actions.append(z);
+  }
+  if (window.showDirectoryPicker) {
+    const s = document.createElement('button'); s.className = 'small' + (zipOk ? '' : ' primary'); s.textContent = 'Save into a folder…';
+    s.onclick = () => saveToFolder(b.files, s).catch(e => { if (e.name !== 'AbortError') s.textContent = 'Save failed: ' + e.message; });
+    actions.append(s);
+  }
+  extra.append(actions);
+  const det = document.createElement('details');
+  det.innerHTML = '<summary></summary><div class="files"></div>';
+  det.querySelector('summary').textContent = 'Files (' + b.files.length + ')';
+  det.addEventListener('toggle', () => {
+    const box = det.querySelector('.files');
+    if (!det.open || box.childElementCount) return;
+    for (const f of b.files.slice(0, 1000)) {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(f.blob); a.download = f.path.split('/').pop(); a.textContent = f.path + ' · ' + fmt(f.size);
+      box.append(a);
+    }
+    if (b.files.length > 1000) box.append(document.createTextNode('…and ' + (b.files.length - 1000) + ' more (use the ZIP)'));
+  });
+  extra.append(det);
+  try { ctl({ t: 'done', id: b.id }); } catch (e) {}
+  if (!sending) keepAwake(false);
 }
 
 function finishIncoming() {
@@ -488,6 +661,10 @@ function finishIncoming() {
   incoming = null;
   if (inc.pending.length) inc.parts.push(new Blob(inc.pending));
   const blob = new Blob(inc.parts, { type: inc.mime });
+  if (inc.batch) {
+    inc.batch.files.push({ path: inc.path, blob, size: blob.size, crc: (inc.crc ^ -1) >>> 0 });
+    return;
+  }
   const secs = (performance.now() - inc.t0) / 1000;
   const ok = inc.got === inc.size;
   setProgress(inc.el, inc.got, inc.size, fmt(inc.got) + (ok ? '' : ' (expected ' + fmt(inc.size) + ')') + ' · ' + fmtSpeed(inc.got / Math.max(secs, 0.001)) + ' avg');
@@ -511,12 +688,26 @@ $('joinCode').addEventListener('keydown', e => { if (e.key === 'Enter') join($('
 $('btnLeave').onclick = () => { const c = conn; onClosed('Disconnected'); try { c && c.close(); } catch (e) {} };
 $('btnText').onclick = () => { sendText($('textIn').value); $('textIn').value = ''; };
 
-const drop = $('drop'), fi = $('fileInput');
+const drop = $('drop'), fi = $('fileInput'), di = $('folderInput');
 drop.onclick = () => fi.click();
+$('btnFiles').onclick = () => fi.click();
+$('btnFolder').onclick = () => di.click();
 fi.onchange = () => { queueFiles([...fi.files]); fi.value = ''; };
+di.onchange = () => {
+  const fs = [...di.files]; di.value = '';
+  if (!fs.length) return;
+  queueFolder(fs.map(f => ({ file: f, path: f.webkitRelativePath || f.name })));
+};
 ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
 ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
-drop.addEventListener('drop', e => { const fs = [...(e.dataTransfer?.files || [])]; if (fs.length) queueFiles(fs); });
+drop.addEventListener('drop', async e => {
+  const dt = e.dataTransfer; if (!dt) return;
+  const entries = [...(dt.items || [])].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean); // must run before any await
+  const fs = [...(dt.files || [])];
+  if (entries.some(x => x.isDirectory)) queueFolder(await walkEntries(entries));
+  else if (fs.length) queueFiles(fs);
+});
+window.lanbeam = { queueFolder, buildZip }; // handy for testing from the console
 document.addEventListener('paste', e => {
   if (!dc || e.target === $('textIn')) return;
   const fs = [...(e.clipboardData?.files || [])]; if (fs.length) queueFiles(fs);
