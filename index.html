@@ -72,6 +72,10 @@ textarea{min-height:80px;resize:vertical}
 .stats .muted{font-size:12px}
 label.chk{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--muted)}
 .hidden{display:none!important}
+.bar.indet i{animation:indet 1.2s ease-in-out infinite;transition:none}
+@keyframes indet{0%{transform:translateX(-100%)}100%{transform:translateX(290%)}}
+.card.attn{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.radios{display:flex;flex-direction:column;gap:6px;margin-top:6px}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 details{margin-top:8px;font-size:14px}
 details summary{cursor:pointer;color:var(--muted)}
@@ -134,6 +138,21 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:20px}
         <div><div class="muted">Received</div><div id="totRecv">0 B</div></div>
       </div>
     </div>
+    <div class="card" id="saveCard">
+      <h2>Where received items go</h2>
+      <div id="saveWhere" class="muted">Downloads folder</div>
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="btnSaveDir">Choose a folder…</button>
+        <button class="hidden" id="btnSaveDl">Use Downloads instead</button>
+      </div>
+      <div id="dlOpts" style="margin-top:12px">
+        <div class="muted" style="font-size:13px">Folders that land in Downloads are saved as:</div>
+        <div class="radios">
+          <label class="chk"><input type="radio" name="fmode" value="zip" checked> One ZIP per folder (keeps the subfolders)</label>
+          <label class="chk"><input type="radio" name="fmode" value="files"> Separate files, one after another</label>
+        </div>
+      </div>
+    </div>
     <div class="card">
       <h2>Send files or folders</h2>
       <div class="row" style="margin-bottom:10px">
@@ -180,7 +199,11 @@ let connectTimer = null;
 let totalSent = 0, totalRecv = 0;
 let sendQueue = [], sending = false;
 let incoming = null;          // {id, name, size, type, parts:[], pending:[], pendingBytes, got, el, t0, batch, path, crc}
-let incomingBatch = null;     // {id, name, count, size, files:[{path, blob, size, crc}], got, el, t0}
+let incomingBatch = null;     // {id, name, count, size, files:[{path, blob, size, crc}], got, el, t0, disk, saved}
+let saveDir = null;           // FileSystemDirectoryHandle chosen by the receiver; files are written into it as they arrive
+let diskQ = Promise.resolve(); // every disk operation runs in arrival order
+let folderMode = 'zip';
+try { folderMode = localStorage.getItem('lanbeam.folderMode') || 'zip'; } catch (e) {}
 let wakeLock = null;
 
 // ---------- helpers ----------
@@ -224,7 +247,8 @@ function addItem(dir, title, meta) {
   return el;
 }
 function setProgress(el, done, total, extra) {
-  el.querySelector('.bar i').style.width = (total ? Math.min(100, done / total * 100) : 100) + '%';
+  el.querySelector('.bar').classList.toggle('indet', total == null); // total unknown while a folder is still being walked
+  el.querySelector('.bar i').style.width = (total == null ? 35 : total ? Math.min(100, done / total * 100) : 100) + '%';
   el.querySelector('.meta').textContent = extra;
 }
 
@@ -404,6 +428,43 @@ function queueFolder(entries) {
   pumpQueue();
 }
 
+// Folder picked through showDirectoryPicker: nothing is listed up front, the walk happens while sending.
+function queueDirHandle(dir) {
+  sendQueue.push({ kind: 'dir', id: uid(), name: safeName(dir.name), handle: dir, size: 0, count: 0,
+                   el: addItem('out', dir.name + '/', 'queued') });
+  pumpQueue();
+}
+
+async function* walkHandle(dir, prefix) {
+  for await (const [name, h] of dir.entries()) {
+    if (h.kind === 'file') yield { h, path: prefix + name };
+    else if (h.kind === 'directory') yield* walkHandle(h, prefix + name + '/');
+  }
+}
+
+async function sendDir(job) {
+  const t0 = performance.now();
+  job.t0 = t0;
+  pendingAcks.set(job.id, job);
+  ctl({ t: 'batch', id: job.id, name: job.name, count: null, size: null });
+  let base = 0, n = 0, skipped = 0;
+  for await (const e of walkHandle(job.handle, job.name + '/')) {
+    let f;
+    try { f = await e.h.getFile(); } catch (err) { skipped++; continue; }
+    n++;
+    await streamFile(f, { id: uid(), b: job.id, path: e.path }, q => {
+      const w = Math.max(0, base + q - dc.bufferedAmount);
+      setProgress(job.el, w, null, 'file ' + n + ' · ' + fmt(w) + ' · ' + fmtSpeed(w / ((performance.now() - t0) / 1000)));
+    });
+    base += f.size;
+    setProgress(job.el, base, null, n + ' files · ' + fmt(base) + ' · ' + fmtSpeed(base / ((performance.now() - t0) / 1000)));
+  }
+  job.count = n; job.size = base; job.skipped = skipped;
+  ctl({ t: 'bend', id: job.id, count: n, size: base });
+  setProgress(job.el, base, base, n + ' files · ' + fmt(base) + ' · finishing…');
+  await waitDrain();
+}
+
 // Collect dropped folders (desktop drag & drop)
 async function walkEntries(entries) {
   const out = [];
@@ -437,7 +498,7 @@ async function pumpQueue() {
   sending = true; keepAwake(true);
   while (sendQueue.length && dc && dc.readyState === 'open') {
     const job = sendQueue[0];
-    try { await (job.kind === 'batch' ? sendBatch(job) : sendFile(job)); } catch (e) { setProgress(job.el, 0, job.size, 'failed: ' + e.message); }
+    try { await (job.kind === 'batch' ? sendBatch(job) : job.kind === 'dir' ? sendDir(job) : sendFile(job)); } catch (e) { setProgress(job.el, 0, job.size, 'failed: ' + e.message); }
     sendQueue.shift();
   }
   sending = false;
@@ -517,13 +578,15 @@ function onData(data) {
     let m; try { m = JSON.parse(data); } catch (e) { return; }
     if (m.t === 'batch') {
       incomingBatch = { id: m.id, name: safeName(m.name), count: m.count, size: m.size, files: [], got: 0, t0: performance.now(), lastUi: 0,
-                        el: addItem('in', safeName(m.name) + '/', '0/' + m.count + ' files · ' + fmt(m.size)) };
+                        disk: !!saveDir, saved: 0, dirs: new Map(),
+                        el: addItem('in', safeName(m.name) + '/', m.count ? '0/' + m.count + ' files · ' + fmt(m.size) : 'starting…') };
       keepAwake(true);
     } else if (m.t === 'file') {
       const batch = m.b && incomingBatch && incomingBatch.id === m.b ? incomingBatch : null;
       incoming = { id: m.id, name: m.name, size: m.size, mime: m.mime || 'application/octet-stream', parts: [], pending: [], pendingBytes: 0, got: 0, t0: performance.now(), lastUi: 0,
-                   batch, path: safePath(m.path || m.name), crc: -1,
+                   batch, path: safePath(m.path || m.name), crc: -1, disk: batch ? batch.disk : !!saveDir,
                    el: batch ? null : addItem('in', m.name, '0 / ' + fmt(m.size)) };
+      if (incoming.disk) openOnDisk(incoming);
       keepAwake(true);
     } else if (m.t === 'end') {
       finishIncoming();
@@ -534,7 +597,7 @@ function onData(data) {
       if (job) {
         pendingAcks.delete(m.id);
         const secs = (performance.now() - job.t0) / 1000;
-        setProgress(job.el, job.size, job.size, (job.kind === 'batch' ? job.count + ' files · ' : '') + fmt(job.size) + ' · delivered · ' + fmtSpeed(job.size / Math.max(secs, 0.001)) + ' avg');
+        setProgress(job.el, job.size, job.size, (job.kind !== 'file' ? job.count + ' files · ' : '') + fmt(job.size) + ' · delivered · ' + fmtSpeed(job.size / Math.max(secs, 0.001)) + ' avg');
       }
     } else if (m.t === 'text') {
       const el = addItem('in', 'Text', 'received');
@@ -552,23 +615,86 @@ function onData(data) {
   incoming.pendingBytes += buf.byteLength;
   incoming.got += buf.byteLength;
   totalRecv += buf.byteLength;
-  if (incoming.pendingBytes >= FLUSH_BYTES) {
+  if (incoming.disk) {
+    if (incoming.pendingBytes >= DISK_BYTES) flushToDisk(incoming);
+  } else if (incoming.pendingBytes >= FLUSH_BYTES) {
     incoming.parts.push(new Blob(incoming.pending)); // lets the browser move data out of JS memory
     incoming.pending = []; incoming.pendingBytes = 0;
   }
   const now = performance.now();
   const b = incoming.batch;
   if (b) {
-    incoming.crc = crc32(incoming.crc, new Uint8Array(buf)); // needed for the ZIP
+    if (!incoming.disk) incoming.crc = crc32(incoming.crc, new Uint8Array(buf)); // needed for the ZIP
     b.got += buf.byteLength;
-    if (now - b.lastUi > 150) {
-      b.lastUi = now;
-      setProgress(b.el, b.got, b.size, (b.files.length + 1) + '/' + b.count + ' files · ' + fmt(b.got) + ' / ' + fmt(b.size) + ' · ' + fmtSpeed(b.got / ((now - b.t0) / 1000)));
-    }
+    if (now - b.lastUi > 150) { b.lastUi = now; batchProgress(b, now); }
   } else if (now - incoming.lastUi > 150) {
     incoming.lastUi = now;
     setProgress(incoming.el, incoming.got, incoming.size, fmt(incoming.got) + ' / ' + fmt(incoming.size) + ' · ' + fmtSpeed(incoming.got / ((now - incoming.t0) / 1000)));
   }
+}
+
+function batchProgress(b, now) {
+  const n = b.files.length + b.saved + 1;
+  const speed = fmtSpeed(b.got / (((now || performance.now()) - b.t0) / 1000));
+  if (b.count) setProgress(b.el, b.got, b.size, n + '/' + b.count + ' files · ' + fmt(b.got) + ' / ' + fmt(b.size) + ' · ' + speed);
+  else setProgress(b.el, b.got, null, 'file ' + n + ' · ' + fmt(b.got) + ' · ' + speed);
+}
+
+// ---------- writing straight into the receiver's chosen folder ----------
+const DISK_BYTES = 8 * 1024 * 1024; // write to disk in 8 MB pieces
+function onDisk(fn) {
+  diskQ = diskQ.then(fn).catch(e => { console.error(e); hint('Could not write to the chosen folder: ' + (e.message || e.name) + '. Pick the folder again or use Downloads.'); });
+  return diskQ;
+}
+async function dirFor(segs, cache) {
+  let d = saveDir, key = '';
+  for (const s of segs) {
+    key += '/' + s;
+    if (cache && cache.has(key)) { d = cache.get(key); continue; }
+    d = await d.getDirectoryHandle(s, { create: true });
+    cache && cache.set(key, d);
+  }
+  return d;
+}
+async function freeName(d, name) {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
+  for (let i = 0; i < 1000; i++) {
+    const cand = i ? stem + ' (' + i + ')' + ext : name;
+    try { await d.getFileHandle(cand); } catch (e) { if (e.name === 'NotFoundError') return cand; }
+  }
+  return stem + ' ' + uid() + ext;
+}
+function openOnDisk(inc) {
+  const segs = inc.batch ? inc.path.split('/') : [safeName(inc.name)];
+  onDisk(async () => {
+    const d = await dirFor(segs.slice(0, -1), inc.batch && inc.batch.dirs);
+    inc.savedName = await freeName(d, segs[segs.length - 1]);
+    inc.savedPath = segs.slice(0, -1).concat(inc.savedName).join('/');
+    const fh = await d.getFileHandle(inc.savedName, { create: true });
+    inc.w = await fh.createWritable();
+  });
+}
+function flushToDisk(inc) {
+  if (!inc.pending.length) return;
+  const blob = new Blob(inc.pending);
+  inc.pending = []; inc.pendingBytes = 0;
+  onDisk(() => inc.w.write(blob));
+}
+
+function setSaveDir(dir) {
+  saveDir = dir;
+  const sup = !!window.showDirectoryPicker;
+  $('saveWhere').textContent = dir
+    ? 'Saving into “' + dir.name + '” as files arrive. Folders are recreated inside it.'
+    : sup ? 'Downloads folder. Choose a folder to keep subfolders and write files to disk as they arrive.'
+          : 'Downloads folder. This browser cannot save into a folder you choose.';
+  $('btnSaveDir').classList.toggle('hidden', !sup);
+  $('btnSaveDir').textContent = dir ? 'Change folder…' : 'Choose a folder…';
+  $('btnSaveDir').classList.toggle('primary', !dir);
+  $('btnSaveDl').classList.toggle('hidden', !dir);
+  $('dlOpts').classList.toggle('hidden', !!dir);
+  $('saveCard').classList.toggle('attn', sup && !dir);
 }
 
 const safeName = s => String(s || 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+$/, '_').slice(0, 200) || 'file';
@@ -623,8 +749,20 @@ async function saveToFolder(files, btn) {
 function finishBatch() {
   const b = incomingBatch; if (!b) return;
   incomingBatch = null;
+  if (b.disk) {
+    onDisk(() => {
+      const secs = (performance.now() - b.t0) / 1000;
+      setProgress(b.el, b.got, b.got, b.saved + ' files · ' + fmt(b.got) + ' · ' + fmtSpeed(b.got / Math.max(secs, 0.001)) + ' avg');
+      const p = document.createElement('div'); p.className = 'muted'; p.style.marginTop = '6px';
+      p.textContent = 'Saved in ' + (saveDir ? saveDir.name : 'the chosen folder') + '/' + b.name;
+      b.el.querySelector('.extra').append(p);
+      try { ctl({ t: 'done', id: b.id }); } catch (e) {}
+      if (!sending && !incoming) keepAwake(false);
+    });
+    return;
+  }
   const secs = (performance.now() - b.t0) / 1000;
-  setProgress(b.el, b.got, b.size, b.files.length + ' files · ' + fmt(b.got) + ' · ' + fmtSpeed(b.got / Math.max(secs, 0.001)) + ' avg');
+  setProgress(b.el, b.got, b.got, b.files.length + ' files · ' + fmt(b.got) + ' · ' + fmtSpeed(b.got / Math.max(secs, 0.001)) + ' avg');
   const extra = b.el.querySelector('.extra');
   const actions = document.createElement('div'); actions.className = 'actions';
   const zipOk = b.files.length < 65535 && b.got + b.files.length * 400 < 4294000000;
@@ -652,6 +790,14 @@ function finishBatch() {
     if (b.files.length > 1000) box.append(document.createTextNode('…and ' + (b.files.length - 1000) + ' more (use the ZIP)'));
   });
   extra.append(det);
+  // Save automatically to Downloads
+  if (folderMode === 'files') {
+    b.files.forEach((f, i) => setTimeout(() => {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(f.blob); a.download = f.path.split('/').pop(); a.click();
+    }, i * 300));
+  } else if (zipOk) {
+    actions.querySelector('button').click();
+  }
   try { ctl({ t: 'done', id: b.id }); } catch (e) {}
   if (!sending) keepAwake(false);
 }
@@ -659,6 +805,21 @@ function finishBatch() {
 function finishIncoming() {
   const inc = incoming; if (!inc) return;
   incoming = null;
+  if (inc.disk) {
+    flushToDisk(inc);
+    onDisk(async () => {
+      if (inc.w) await inc.w.close();
+      if (inc.batch) { inc.batch.saved++; return; }
+      const secs = (performance.now() - inc.t0) / 1000;
+      setProgress(inc.el, inc.got, inc.size, fmt(inc.got) + ' · ' + fmtSpeed(inc.got / Math.max(secs, 0.001)) + ' avg');
+      const p = document.createElement('div'); p.className = 'muted'; p.style.marginTop = '6px';
+      p.textContent = 'Saved as ' + (saveDir ? saveDir.name + '/' : '') + (inc.savedPath || inc.name);
+      inc.el.querySelector('.extra').append(p);
+      try { ctl({ t: 'done', id: inc.id }); } catch (e) {}
+    });
+    if (!sending && !incomingBatch) keepAwake(false);
+    return;
+  }
   if (inc.pending.length) inc.parts.push(new Blob(inc.pending));
   const blob = new Blob(inc.parts, { type: inc.mime });
   if (inc.batch) {
@@ -691,10 +852,21 @@ $('btnText').onclick = () => { sendText($('textIn').value); $('textIn').value = 
 const drop = $('drop'), fi = $('fileInput'), di = $('folderInput');
 drop.onclick = () => fi.click();
 $('btnFiles').onclick = () => fi.click();
-$('btnFolder').onclick = () => di.click();
+$('btnFolder').onclick = async () => {
+  if (window.showDirectoryPicker) {
+    let dir;
+    try { dir = await window.showDirectoryPicker({ id: 'lanbeam-send', mode: 'read' }); }
+    catch (e) { if (e.name !== 'AbortError') hint('Could not open that folder: ' + e.message); return; }
+    hint('');
+    queueDirHandle(dir);
+  } else {
+    hint('This browser lists the whole folder before sending starts. Big folders can take a while after you tap Upload.');
+    di.click();
+  }
+};
 fi.onchange = () => { queueFiles([...fi.files]); fi.value = ''; };
 di.onchange = () => {
-  const fs = [...di.files]; di.value = '';
+  const fs = [...di.files]; di.value = ''; hint('');
   if (!fs.length) return;
   queueFolder(fs.map(f => ({ file: f, path: f.webkitRelativePath || f.name })));
 };
@@ -707,7 +879,17 @@ drop.addEventListener('drop', async e => {
   if (entries.some(x => x.isDirectory)) queueFolder(await walkEntries(entries));
   else if (fs.length) queueFiles(fs);
 });
-window.lanbeam = { queueFolder, buildZip }; // handy for testing from the console
+$('btnSaveDir').onclick = async () => {
+  try { setSaveDir(await window.showDirectoryPicker({ id: 'lanbeam-save', mode: 'readwrite' })); hint(''); }
+  catch (e) { if (e.name !== 'AbortError') hint('Could not use that folder: ' + e.message + (/android/i.test(navigator.userAgent) ? ' On Android, make a new folder inside Download (for example "LAN Beam") and pick that.' : '')); }
+};
+$('btnSaveDl').onclick = () => setSaveDir(null);
+document.querySelectorAll('input[name=fmode]').forEach(r => {
+  r.checked = r.value === folderMode;
+  r.onchange = () => { folderMode = r.value; try { localStorage.setItem('lanbeam.folderMode', folderMode); } catch (e) {} };
+});
+setSaveDir(null);
+window.lanbeam = { queueFolder, queueDirHandle, buildZip, setSaveDir }; // handy for testing from the console
 document.addEventListener('paste', e => {
   if (!dc || e.target === $('textIn')) return;
   const fs = [...(e.clipboardData?.files || [])]; if (fs.length) queueFiles(fs);

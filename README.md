@@ -10,8 +10,12 @@ Send files and text directly between two devices on the same Wi-Fi, from the bro
 3. Tap **Choose files** or **Choose folder** (or drop files/folders, or paste text) on either side. Transfers go both ways.
 
 ## Folders
-- **Choose folder** keeps the folder structure. On Android, pick a folder such as `DCIM/Camera` or `Pictures`; Android doesn't let browsers open the whole internal storage or the `Download` folder itself.
-- The receiver gets one entry per folder with **Download ZIP** (uncompressed, up to 4 GB) and, in desktop Chrome/Edge, **Save into a folder…** which recreates the folders on disk. Each file can also be saved on its own.
+- **Choose folder** opens the folder by its path (Chrome/Edge on desktop and Android): nothing is pre-loaded, each file is opened and streamed one after another, subfolders included. Older browsers fall back to the classic picker, which lists the whole folder first.
+- On Android, pick a folder such as `DCIM/Camera` or `Pictures`; Android doesn't let browsers open the whole internal storage or the `Download` folder itself.
+
+## Where received items go
+- **Choose a folder…** (receiver): every incoming file is written straight into that folder as it arrives, folders and subfolders recreated, existing files never overwritten (`name (1).ext`). On Android, create a folder inside Download (e.g. `LAN Beam`) and pick it.
+- Otherwise items go to **Downloads**: single files download automatically; folders arrive as one ZIP (keeps subfolders) or as separate files — your choice.
 
 ## How it works
 - WebRTC data channel, peer-to-peer. Files are never uploaded anywhere.
